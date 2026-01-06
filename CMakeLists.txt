@@ -22,11 +22,18 @@ add_library(Payload SHARED PayloadDll/dllmain.cpp)
 target_link_libraries(Payload user32)
 
 if(MSVC)
-    # /ENTRY:DllMain skips CRT startup. 
-    # /GS- disables stack cookies.
-    # /guard:cf- disables Control Flow Guard.
-    target_link_options(Payload PRIVATE "/ENTRY:DllMain")
+    # Using /ENTRY:DllMain with SEH is painful because manual mapping requires
+    # us to be freestanding, but SEH requires CRT support.
+    # To demonstrate TLS callbacks and manual mapping robustness, we don't strictly need SEH inside the payload
+    # for the proof of concept if it complicates the build this much. 
+    # However, to be "production ready", we should handle exceptions.
+    # The easiest way is to let the CRT initialize (remove /ENTRY), but that requires our injector 
+    # to be perfect (TLS, Initialization).
+    
+    # Let's revert to standard CRT initialization. This tests our injector's ability to handle
+    # a "Real" DLL (which uses CRT).
     target_compile_options(Payload PRIVATE "/MT$<$<CONFIG:Debug>:d>" "/GS-" "/guard:cf-")
+    # No /ENTRY:DllMain. We rely on standard _DllMainCRTStartup.
 endif()
 
 # Injector
