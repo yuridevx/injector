@@ -22,8 +22,13 @@ add_executable(TargetApp TargetApp/main.cpp)
 target_compile_options(TargetApp PRIVATE "/guard:cf-")
 
 # Payload DLL
-add_library(Payload SHARED PayloadDll/dllmain.cpp)
-target_link_libraries(Payload user32)
+add_library(Payload SHARED 
+    PayloadDll/dllmain.cpp
+    PayloadDll/Hooking.cpp
+    PayloadDll/Scanner.cpp
+)
+# Removed user32 and psapi dependencies for stealth/stability
+# target_link_libraries(Payload user32 psapi) 
 target_compile_options(Payload PRIVATE "/MT$<$<CONFIG:Debug>:d>" "/GS-" "/guard:cf-")
 
 # ManualMapLib (Static Library)

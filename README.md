@@ -7,6 +7,8 @@ A robust Manual Mapping Injector for Windows x64, implemented in C++. This proje
 - **Pure C++ Implementation**: No external dependencies other than Windows SDK.
 - **Manual PE Parsing & Mapping**: Maps headers, sections, and handles relocations.
 - **Import Resolution**: Resolves imports and handles forwarded exports.
+- **Trampoline Hooking**: MinHook-style hooking engine using absolute Jumps (x64).
+- **Pattern Scanning**: Dynamic signature scanning to locate code/data at runtime.
 - **TLS Support**: Executes TLS callbacks if present.
 - **SEH Support**: Registers exception handlers using `RtlAddFunctionTable`.
 - **Shellcode Execution**: Uses a custom shellcode loader to initialize the injected DLL.
@@ -55,5 +57,5 @@ A robust Manual Mapping Injector for Windows x64, implemented in C++. This proje
 
 A PowerShell test script is provided to verify functionality:
 ```powershell
-powershell -ExecutionPolicy Bypass -File test_injection.ps1
+powershell -ExecutionPolicy Bypass -File test_extensive.ps1
 ```

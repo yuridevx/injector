@@ -1,4 +1,5 @@
 #include "ManualMapper.h"
+#include "XorStr.h"
 #include <iostream>
 #include <fstream>
 #include <TlHelp32.h>
@@ -32,21 +33,6 @@ public:
     }
 private:
     HANDLE m_h;
-};
-
-struct MANUAL_MAPPING_DATA {
-    DWORD64 pLoadLibraryA;
-    DWORD64 pGetProcAddress;
-    DWORD64 pRtlAddFunctionTable;
-    DWORD64 pBaseAddress;
-    DWORD64 pDllMain;
-    DWORD64 pTlsDirectory;
-    DWORD   TlsSize;
-    DWORD   Padding;
-    DWORD64 pExceptionDirectory;
-    DWORD   ExceptionSize;
-    DWORD   Reason;
-    BYTE    Status;
 };
 
 extern "C" void LoaderShellcode();
@@ -85,6 +71,10 @@ InjectionError ManualMapper::Inject(DWORD pid, const char* dllPath) {
         return InjectionError::InvalidProcess;
     }
 
+    return Inject(hProc, NULL, dllPath);
+}
+
+InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dllPath) {
     BOOL wow64 = FALSE;
     IsWow64Process(hProc, &wow64);
     if (wow64) {
@@ -124,30 +114,29 @@ InjectionError ManualMapper::Inject(DWORD pid, const char* dllPath) {
 
     InjectionError err = InjectionError::Success;
 
-    if (!MapSections(hProc, buffer, pNt, pTargetBase)) { 
+    if (!MapSections(hProc, buffer, pNt, pTargetBase)) {
         Log("Failed to map sections.");
-        err = InjectionError::MappingFailed; goto cleanup; 
+        err = InjectionError::MappingFailed; goto cleanup;
     }
-    if (!ProcessRelocations(hProc, pNt, pTargetBase)) { 
+    if (!ProcessRelocations(hProc, pNt, pTargetBase)) {
         Log("Failed to process relocations.");
-        err = InjectionError::RelocationFailed; goto cleanup; 
+        err = InjectionError::RelocationFailed; goto cleanup;
     }
-    if (!ProcessImports(hProc, pNt, pTargetBase)) { 
-        Log("Failed to process imports.");
-        err = InjectionError::ImportResolutionFailed; goto cleanup; 
-    }
-    if (!ApplyProtections(hProc, pNt, pTargetBase)) { 
+    // Imports are now processed by shellcode
+    if (!ApplyProtections(hProc, pNt, pTargetBase)) {
         Log("Failed to apply memory protections.");
-        err = InjectionError::ProtectionFailed; goto cleanup; 
+        err = InjectionError::ProtectionFailed; goto cleanup;
     }
 
     // Shellcode Setup
     {
-        // Resolve kernel32.dll helper functions from REMOTE process directly
-        // This ensures we get the addresses valid in the target, not our process.
-        HMODULE hKernel32 = GetRemoteModuleHandle(hProc, "kernel32.dll");
+        // Resolve kernel32.dll helper functions
+        // Strategy: Use Local Address (System DLLs are shared/aligned in x64)
+        // This is the most robust method for Early Injection (CREATE_SUSPENDED) where
+        // the target's loader hasn't initialized the Ldr list yet.
+        HMODULE hKernel32 = GetModuleHandleA(XOR("kernel32.dll"));
         if (!hKernel32) {
-             Log("Failed to find kernel32.dll in target.");
+             Log("Failed to find local kernel32.dll.");
              err = InjectionError::UnknownError; goto cleanup;
         }
 
@@ -156,13 +145,13 @@ InjectionError ManualMapper::Inject(DWORD pid, const char* dllPath) {
         data.pDllMain = (DWORD64)pTargetBase + pNt->OptionalHeader.AddressOfEntryPoint;
         data.Reason = DLL_PROCESS_ATTACH;
         
-        // Use our new robust remote proc address resolver
-        data.pLoadLibraryA = GetRemoteProcAddress(hProc, hKernel32, "LoadLibraryA");
-        data.pGetProcAddress = GetRemoteProcAddress(hProc, hKernel32, "GetProcAddress");
-        data.pRtlAddFunctionTable = GetRemoteProcAddress(hProc, hKernel32, "RtlAddFunctionTable");
+        // Resolve using local GetProcAddress (fast and reliable for System DLLs)
+        data.pLoadLibraryA = (DWORD64)GetProcAddress(hKernel32, XOR("LoadLibraryA"));
+        data.pGetProcAddress = (DWORD64)GetProcAddress(hKernel32, XOR("GetProcAddress"));
+        data.pRtlAddFunctionTable = (DWORD64)GetProcAddress(hKernel32, XOR("RtlAddFunctionTable"));
         
         if (!data.pLoadLibraryA || !data.pGetProcAddress || !data.pRtlAddFunctionTable) {
-             Log("Failed to resolve kernel32 exports in target.");
+             Log("Failed to resolve kernel32 exports locally.");
              err = InjectionError::UnknownError; goto cleanup;
         }
 
@@ -170,6 +159,12 @@ InjectionError ManualMapper::Inject(DWORD pid, const char* dllPath) {
             data.pTlsDirectory = (DWORD64)pTargetBase + pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
             data.TlsSize = pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].Size;
         }
+        
+        // Populate Import Directory for Shellcode Resolution
+        if (pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size > 0) {
+            data.pImportDirectory = (DWORD64)pTargetBase + pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+        }
+
         if (pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size > 0) {
             data.pExceptionDirectory = (DWORD64)pTargetBase + pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
             data.ExceptionSize = pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
@@ -179,11 +174,16 @@ InjectionError ManualMapper::Inject(DWORD pid, const char* dllPath) {
         WriteProcessMemory(hProc, pData, &data, sizeof(data), NULL);
         
         size_t shellcodeSize = (size_t)LoaderShellcodeEnd - (size_t)LoaderShellcode;
-        void* pShellcode = VirtualAllocEx(hProc, NULL, shellcodeSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        // ALLOCATE AS RW FIRST (Avoids RWX detection)
+        void* pShellcode = VirtualAllocEx(hProc, NULL, shellcodeSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         WriteProcessMemory(hProc, pShellcode, (LPCVOID)LoaderShellcode, shellcodeSize, NULL);
         
+        // FLIP TO RX
+        DWORD oldProt;
+        VirtualProtectEx(hProc, pShellcode, shellcodeSize, PAGE_EXECUTE_READ, &oldProt);
+        
         Log("Hijacking thread to execute shellcode...");
-        if (!ThreadHijack(hProc, pShellcode, pData)) {
+        if (!ThreadHijack(hProc, hThread, pShellcode, pData)) {
             Log("Failed to hijack thread.");
             err = InjectionError::ThreadHijackFailed;
             VirtualFreeEx(hProc, pData, 0, MEM_RELEASE);
@@ -204,17 +204,147 @@ cleanup:
 // Remote Logic
 // ---------------------------------------------------------
 
+// Minimal definitions for PEB walking
+typedef struct _UNICODE_STRING {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} UNICODE_STRING;
+
+typedef struct _PEB_LDR_DATA {
+    ULONG Length;
+    UCHAR Initialized;
+    PVOID SsHandle;
+    LIST_ENTRY InLoadOrderModuleList;
+    LIST_ENTRY InMemoryOrderModuleList;
+    LIST_ENTRY InInitializationOrderModuleList;
+} PEB_LDR_DATA, *PPEB_LDR_DATA;
+
+typedef struct _LDR_DATA_TABLE_ENTRY {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+    PVOID DllBase;
+    PVOID EntryPoint;
+    ULONG SizeOfImage;
+    UNICODE_STRING FullDllName;
+    UNICODE_STRING BaseDllName;
+} LDR_DATA_TABLE_ENTRY, *PLDR_DATA_TABLE_ENTRY;
+
+typedef struct _PEB {
+    UCHAR InheritedAddressSpace;
+    UCHAR ReadImageFileExecOptions;
+    UCHAR BeingDebugged;
+    UCHAR BitField;
+    UCHAR Padding0[4];
+    PVOID Mutant;
+    PVOID ImageBaseAddress;
+    PPEB_LDR_DATA Ldr;
+} PEB, *PPEB;
+
+typedef struct _PROCESS_BASIC_INFORMATION {
+    PVOID Reserved1;
+    PPEB PebBaseAddress;
+    PVOID Reserved2[2];
+    ULONG_PTR UniqueProcessId;
+    PVOID Reserved3;
+} PROCESS_BASIC_INFORMATION;
+
+typedef NTSTATUS (NTAPI *pNtQueryInformationProcess)(
+    HANDLE ProcessHandle,
+    DWORD ProcessInformationClass,
+    PVOID ProcessInformation,
+    ULONG ProcessInformationLength,
+    PULONG ReturnLength
+);
+
 HMODULE ManualMapper::GetRemoteModuleHandle(HANDLE hProc, const char* moduleName) {
-    // 1. Snapshot method (easiest for now, though parsing PEB is stealthier)
+    // Strategy: Walk the PEB Ldr list. This is stealthier than CreateToolhelp32Snapshot
+    // and works reliably for loaded modules in the target.
+
+    static pNtQueryInformationProcess NtQueryInfoProcess = nullptr;
+    if (!NtQueryInfoProcess) {
+        HMODULE hNtdll = GetModuleHandleA("ntdll.dll");
+        if (hNtdll) NtQueryInfoProcess = (pNtQueryInformationProcess)GetProcAddress(hNtdll, "NtQueryInformationProcess");
+    }
+
+    if (!NtQueryInfoProcess) return NULL;
+
+    PROCESS_BASIC_INFORMATION pbi = { 0 };
+    ULONG len = 0;
+    NTSTATUS status = NtQueryInfoProcess(hProc, 0, &pbi, sizeof(pbi), &len); // 0 = ProcessBasicInformation
+    
+    if (status != 0 || !pbi.PebBaseAddress) {
+        // Fallback to Snapshot if PEB access fails (e.g. rights issue, though we have PROCESS_ALL_ACCESS)
+        goto snapshot_fallback;
+    }
+
+    PEB peb;
+    if (!ReadProcessMemory(hProc, pbi.PebBaseAddress, &peb, sizeof(peb), NULL)) goto snapshot_fallback;
+
+    PEB_LDR_DATA ldr;
+    if (!ReadProcessMemory(hProc, peb.Ldr, &ldr, sizeof(ldr), NULL)) goto snapshot_fallback;
+
+    // Walk InLoadOrderModuleList
+    LIST_ENTRY* pHead = ldr.InLoadOrderModuleList.Flink;
+    LIST_ENTRY* pCurrent = pHead;
+
+    // Guard against infinite loops with a max iteration count
+    int safety = 0;
+    while (safety < 200) {
+        LDR_DATA_TABLE_ENTRY entry;
+        // We calculate address of the containing structure based on the list entry offset
+        // InLoadOrderLinks is the first member of LDR_DATA_TABLE_ENTRY, so pointer matches.
+        if (!ReadProcessMemory(hProc, pCurrent, &entry, sizeof(entry), NULL)) break;
+
+        if (entry.BaseDllName.Length > 0 && entry.BaseDllName.Buffer != NULL) {
+            wchar_t wName[MAX_PATH];
+            SIZE_T bytesRead = 0;
+            size_t maxRead = (entry.BaseDllName.Length < sizeof(wName) - 2) ? entry.BaseDllName.Length : sizeof(wName) - 2;
+            
+            if (ReadProcessMemory(hProc, entry.BaseDllName.Buffer, wName, maxRead, &bytesRead)) {
+                wName[bytesRead / 2] = 0; // Null terminate
+
+                // Compare names
+#ifdef UNICODE
+                wchar_t wTarget[MAX_PATH];
+                size_t converted = 0;
+                mbstowcs_s(&converted, wTarget, moduleName, MAX_PATH);
+                if (_wcsicmp(wName, wTarget) == 0) return (HMODULE)entry.DllBase;
+#else
+                char aName[MAX_PATH];
+                size_t converted = 0;
+                wcstombs_s(&converted, aName, wName, MAX_PATH);
+                if (_stricmp(aName, moduleName) == 0) return (HMODULE)entry.DllBase;
+#endif
+            }
+        }
+
+        pCurrent = entry.InLoadOrderLinks.Flink;
+        if (pCurrent == pHead) break;
+        safety++;
+    }
+
+snapshot_fallback:
+    // 1. Snapshot method (Legacy/Fallback)
     HandleGuard hSnap(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetProcessId(hProc)));
     if (hSnap.IsValid()) {
         MODULEENTRY32 modEntry;
         modEntry.dwSize = sizeof(modEntry);
         if (Module32First(hSnap, &modEntry)) {
             do {
+#ifdef UNICODE
+                wchar_t wModuleName[256];
+                size_t convertedChars = 0;
+                mbstowcs_s(&convertedChars, wModuleName, moduleName, 255);
+                if (_wcsicmp(modEntry.szModule, wModuleName) == 0) {
+                    return modEntry.hModule;
+                }
+#else
                 if (_stricmp(modEntry.szModule, moduleName) == 0) {
                     return modEntry.hModule;
                 }
+#endif
             } while (Module32Next(hSnap, &modEntry));
         }
     }
@@ -268,9 +398,9 @@ DWORD64 ManualMapper::GetRemoteProcAddress(HANDLE hProc, HMODULE hRemoteMod, con
                              
                              HMODULE hFwdMod = GetRemoteModuleHandle(hProc, modName.c_str());
                              if (!hFwdMod) {
-                                 // Try to load it? Or fail. 
-                                 // For production, maybe just fail or fallback.
-                                 // If kernel32 forwards to kernelbase, kernelbase IS loaded.
+                                 // Forwarded module not found. 
+                                 // This is critical. If we can't find it, we can't resolve it.
+                                 // We cannot safely load libraries from here.
                                  return 0; 
                              }
                              return GetRemoteProcAddress(hProc, hFwdMod, fnName.c_str());
@@ -340,82 +470,6 @@ bool ManualMapper::ProcessRelocations(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYT
     return true;
 }
 
-bool ManualMapper::ProcessImports(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase) {
-    if (pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size == 0) return true;
-
-    DWORD importRVA = pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    while(true) {
-         IMAGE_IMPORT_DESCRIPTOR importDesc;
-         if (!ReadProcessMemory(hProc, pTargetBase + importRVA, &importDesc, sizeof(importDesc), NULL)) return false;
-         if (importDesc.Name == 0) break;
-
-         char modName[256];
-         ReadProcessMemory(hProc, pTargetBase + importDesc.Name, modName, 256, NULL);
-         
-         // 1. Check if module is loaded in target
-         HMODULE hRemoteMod = GetRemoteModuleHandle(hProc, modName);
-         if (!hRemoteMod) {
-             // 2. If not, try to load it via LoadLibraryA injected into target
-             Log("Module %s not loaded in target. Attempting to load...", modName);
-             
-             // Get LoadLibraryA address (assume kernel32 is loaded, it always is)
-             HMODULE hKernel32 = GetRemoteModuleHandle(hProc, "kernel32.dll");
-             if (!hKernel32) return false;
-             
-             DWORD64 pLoadLib = GetRemoteProcAddress(hProc, hKernel32, "LoadLibraryA");
-             if (!pLoadLib) return false;
-
-             void* pRemoteString = VirtualAllocEx(hProc, NULL, 256, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-             WriteProcessMemory(hProc, pRemoteString, modName, strlen(modName) + 1, NULL);
-
-             HandleGuard hThread(CreateRemoteThread(hProc, NULL, 0, (LPTHREAD_START_ROUTINE)pLoadLib, pRemoteString, 0, NULL));
-             if (hThread.IsValid()) WaitForSingleObject(hThread, 5000);
-             VirtualFreeEx(hProc, pRemoteString, 0, MEM_RELEASE);
-
-             // Re-check
-             hRemoteMod = GetRemoteModuleHandle(hProc, modName);
-             if (!hRemoteMod) {
-                 Log("Failed to load dependency: %s", modName);
-                 return false;
-             }
-         }
-         
-         DWORD64 originalFirstThunkRVA = importDesc.OriginalFirstThunk;
-         DWORD64 firstThunkRVA = importDesc.FirstThunk;
-         if (originalFirstThunkRVA == 0) originalFirstThunkRVA = firstThunkRVA;
-
-         int thunkIndex = 0;
-         while(true) {
-             IMAGE_THUNK_DATA64 thunkData;
-             ReadProcessMemory(hProc, pTargetBase + originalFirstThunkRVA + (thunkIndex * sizeof(IMAGE_THUNK_DATA64)), &thunkData, sizeof(thunkData), NULL);
-             if (thunkData.u1.AddressOfData == 0) break;
-
-             DWORD64 remoteFuncAddr = 0;
-             if (thunkData.u1.Ordinal & IMAGE_ORDINAL_FLAG64) {
-                 // Import by Ordinal
-                 // Not fully implemented in GetRemoteProcAddress yet, but rare for modern DLLs
-                 // TODO: Implement GetRemoteProcAddressByOrdinal
-                 Log("Import by ordinal not supported in this version.");
-                 return false; 
-             } else {
-                 DWORD64 nameRVA = thunkData.u1.AddressOfData;
-                 char funcName[256];
-                 ReadProcessMemory(hProc, pTargetBase + nameRVA + 2, funcName, 256, NULL);
-                 remoteFuncAddr = GetRemoteProcAddress(hProc, hRemoteMod, funcName);
-             }
-
-             if (remoteFuncAddr == 0) {
-                 Log("Failed to resolve import function.");
-                 return false;
-             }
-             WriteProcessMemory(hProc, pTargetBase + firstThunkRVA + (thunkIndex * sizeof(IMAGE_THUNK_DATA64)), &remoteFuncAddr, sizeof(remoteFuncAddr), NULL);
-             thunkIndex++;
-         }
-         importRVA += sizeof(IMAGE_IMPORT_DESCRIPTOR);
-    }
-    return true;
-}
-
 bool ManualMapper::ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase) {
     DWORD oldProt;
 
@@ -428,16 +482,16 @@ bool ManualMapper::ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE*
 
     PIMAGE_SECTION_HEADER pSection = IMAGE_FIRST_SECTION(pNt);
     for (int i = 0; i < pNt->FileHeader.NumberOfSections; i++) {
-        DWORD protection = PAGE_READONLY;
+        DWORD protection = PAGE_READWRITE; // Default to RW for data (allows IAT write)
         DWORD sc = pSection[i].Characteristics;
         
         if (sc & IMAGE_SCN_MEM_EXECUTE) {
             if (sc & IMAGE_SCN_MEM_WRITE) protection = PAGE_EXECUTE_READWRITE;
             else protection = PAGE_EXECUTE_READ;
-        } else {
-            if (sc & IMAGE_SCN_MEM_WRITE) protection = PAGE_READWRITE;
-            else protection = PAGE_READONLY;
-        }
+        } 
+        // Else: Keep PAGE_READWRITE. 
+        // We cannot use PAGE_READONLY because the Shellcode needs to write resolved imports 
+        // to the IAT (which is typically in .rdata) AFTER protections are applied.
         
         if (pSection[i].SizeOfRawData > 0) {
             VirtualProtectEx(hProc, pTargetBase + pSection[i].VirtualAddress, pSection[i].SizeOfRawData, protection, &oldProt);
@@ -446,31 +500,36 @@ bool ManualMapper::ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE*
     return true;
 }
 
-bool ManualMapper::ThreadHijack(HANDLE hProc, void* pShellcode, void* pData) {
-    HandleGuard hSnap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-    if (!hSnap.IsValid()) return false;
+bool ManualMapper::ThreadHijack(HANDLE hProc, HANDLE hThread, void* pShellcode, void* pData) {
+    HandleGuard hThreadGuard;
     
-    THREADENTRY32 te;
-    te.dwSize = sizeof(te);
-    DWORD pid = GetProcessId(hProc);
-    DWORD tid = 0;
-    
-    if (Thread32First(hSnap, &te)) {
-        do {
-            if (te.th32OwnerProcessID == pid) {
-                tid = te.th32ThreadID;
-                break;
-            }
-        } while (Thread32Next(hSnap, &te));
+    if (hThread == NULL) {
+        HandleGuard hSnap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+        if (!hSnap.IsValid()) return false;
+        
+        THREADENTRY32 te;
+        te.dwSize = sizeof(te);
+        DWORD pid = GetProcessId(hProc);
+        DWORD tid = 0;
+        
+        if (Thread32First(hSnap, &te)) {
+            do {
+                if (te.th32OwnerProcessID == pid) {
+                    tid = te.th32ThreadID;
+                    break;
+                }
+            } while (Thread32Next(hSnap, &te));
+        }
+        
+        if (tid == 0) {
+            Log("No threads found in target process.");
+            return false;
+        }
+        
+        hThreadGuard.Reset(OpenThread(THREAD_ALL_ACCESS, FALSE, tid));
+        if (!hThreadGuard.IsValid()) return false;
+        hThread = hThreadGuard;
     }
-    
-    if (tid == 0) {
-        Log("No threads found in target process.");
-        return false;
-    }
-    
-    HandleGuard hThread(OpenThread(THREAD_ALL_ACCESS, FALSE, tid));
-    if (!hThread.IsValid()) return false;
     
     SuspendThread(hThread);
     
@@ -478,7 +537,26 @@ bool ManualMapper::ThreadHijack(HANDLE hProc, void* pShellcode, void* pData) {
     ctx.ContextFlags = CONTEXT_FULL;
     GetThreadContext(hThread, &ctx);
     
-    WriteProcessMemory(hProc, (BYTE*)pShellcode + 37, &pData, 8, NULL);
+    // Dynamically find placeholder
+    size_t shellcodeSize = (size_t)LoaderShellcodeEnd - (size_t)LoaderShellcode;
+    std::vector<BYTE> shellcodeBuffer(shellcodeSize);
+    memcpy(shellcodeBuffer.data(), (void*)LoaderShellcode, shellcodeSize);
+    
+    bool found = false;
+    for (size_t i = 0; i < shellcodeSize - 8; i++) {
+        if (*(DWORD64*)(shellcodeBuffer.data() + i) == 0x1122334455667788) {
+            *(DWORD64*)(shellcodeBuffer.data() + i) = (DWORD64)pData;
+            found = true;
+            break;
+        }
+    }
+    
+    if (!found) {
+        Log("Failed to find placeholder in shellcode.");
+        return false;
+    }
+    
+    WriteProcessMemory(hProc, pShellcode, shellcodeBuffer.data(), shellcodeSize, NULL);
     
     ctx.Rsp -= 8;
     WriteProcessMemory(hProc, (LPVOID)ctx.Rsp, &ctx.Rip, 8, NULL);

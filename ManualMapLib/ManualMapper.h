@@ -21,12 +21,28 @@ enum class InjectionError {
     UnknownError
 };
 
+struct MANUAL_MAPPING_DATA {
+    DWORD64 pLoadLibraryA;
+    DWORD64 pGetProcAddress;
+    DWORD64 pRtlAddFunctionTable;
+    DWORD64 pBaseAddress;
+    DWORD64 pDllMain;
+    DWORD64 pTlsDirectory;
+    DWORD   TlsSize;
+    DWORD64 pImportDirectory; // Replaced Padding/Added
+    DWORD64 pExceptionDirectory;
+    DWORD   ExceptionSize;
+    DWORD   Reason;
+    BYTE    Status;
+};
+
 using LogCallback = std::function<void(const char*)>;
 
 class ManualMapper {
 public:
     // Always runs with maximum stealth (ErasePEHeader = true, etc.)
     static InjectionError Inject(DWORD pid, const char* dllPath);
+    static InjectionError Inject(HANDLE hProc, HANDLE hThread, const char* dllPath);
     
     static void SetLogger(LogCallback logger);
 
@@ -36,9 +52,10 @@ private:
 
     static bool MapSections(HANDLE hProc, const std::vector<BYTE>& buffer, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase);
     static bool ProcessRelocations(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase);
-    static bool ProcessImports(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase);
+    // ProcessImports is now handled by shellcode, but we might need a helper for recursive mapping checks
+    static bool CheckRecursiveDependencies(HANDLE hProc, const char* dllPath);
     static bool ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase);
-    static bool ThreadHijack(HANDLE hProc, void* pShellcode, void* pData);
+    static bool ThreadHijack(HANDLE hProc, HANDLE hThread, void* pShellcode, void* pData);
     
     // Robust Remote Parsing
     static HMODULE GetRemoteModuleHandle(HANDLE hProc, const char* moduleName);
