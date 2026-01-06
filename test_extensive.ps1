@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$binDir = "build\bin\Release"
+$binDir = Resolve-Path "release"
 $targetAppPath = Join-Path $binDir "TargetApp.exe"
 $injectorPath = Join-Path $binDir "Injector.exe"
 $payloadPath = Join-Path $binDir "Payload.dll"

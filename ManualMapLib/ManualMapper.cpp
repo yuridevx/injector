@@ -1,5 +1,4 @@
 #include "ManualMapper.h"
-#include "XorStr.h"
 #include <iostream>
 #include <fstream>
 #include <TlHelp32.h>
@@ -136,7 +135,7 @@ InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dl
         // Strategy: Use Local Address (System DLLs are shared/aligned in x64)
         // This is the most robust method for Early Injection (CREATE_SUSPENDED) where
         // the target's loader hasn't initialized the Ldr list yet.
-        HMODULE hKernel32 = GetModuleHandleA(XOR("kernel32.dll"));
+        HMODULE hKernel32 = GetModuleHandleA("kernel32.dll");
         if (!hKernel32) {
              Log("Failed to find local kernel32.dll.");
              err = InjectionError::UnknownError; goto cleanup;
@@ -148,9 +147,9 @@ InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dl
         data.Reason = DLL_PROCESS_ATTACH;
         
         // Resolve using local GetProcAddress (fast and reliable for System DLLs)
-        data.pLoadLibraryA = (DWORD64)GetProcAddress(hKernel32, XOR("LoadLibraryA"));
-        data.pGetProcAddress = (DWORD64)GetProcAddress(hKernel32, XOR("GetProcAddress"));
-        data.pRtlAddFunctionTable = (DWORD64)GetProcAddress(hKernel32, XOR("RtlAddFunctionTable"));
+        data.pLoadLibraryA = (DWORD64)GetProcAddress(hKernel32, "LoadLibraryA");
+        data.pGetProcAddress = (DWORD64)GetProcAddress(hKernel32, "GetProcAddress");
+        data.pRtlAddFunctionTable = (DWORD64)GetProcAddress(hKernel32, "RtlAddFunctionTable");
         
         if (!data.pLoadLibraryA || !data.pGetProcAddress || !data.pRtlAddFunctionTable) {
              Log("Failed to resolve kernel32 exports locally.");

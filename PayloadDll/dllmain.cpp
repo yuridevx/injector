@@ -2,7 +2,6 @@
 #include <iostream>
 #include "Hooking.h"
 #include "Scanner.h"
-#include "../ManualMapLib/XorStr.h"
 
 // Helper to log to file (since we might not have a console attached properly or it's messy)
 void Log(const char* fmt, ...) {
@@ -108,7 +107,7 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         {
             // We use GetProcAddress here to be reliable for the hook test, 
             // but in a real scenario we'd use the scanner result.
-            void* pSecretFn = (void*)GetProcAddress(hMain, XOR("SecretFunction"));
+            void* pSecretFn = (void*)GetProcAddress(hMain, "SecretFunction");
             if (pSecretFn) {
                 Log("[Hook] Hooking SecretFunction at %p...\n", pSecretFn);
                 if (Hooking::Hook(pSecretFn, (void*)DetourSecretFunction, (void**)&oSecretFunction)) {
