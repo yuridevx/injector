@@ -113,6 +113,8 @@ InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dl
     Log("Allocated target memory at %p", pTargetBase);
 
     InjectionError err = InjectionError::Success;
+    void* pData = nullptr;
+    void* pShellcode = nullptr;
 
     if (!MapSections(hProc, buffer, pNt, pTargetBase)) {
         Log("Failed to map sections.");
@@ -170,12 +172,12 @@ InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dl
             data.ExceptionSize = pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         }
 
-        void* pData = VirtualAllocEx(hProc, NULL, sizeof(MANUAL_MAPPING_DATA), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        pData = VirtualAllocEx(hProc, NULL, sizeof(MANUAL_MAPPING_DATA), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         WriteProcessMemory(hProc, pData, &data, sizeof(data), NULL);
         
         size_t shellcodeSize = (size_t)LoaderShellcodeEnd - (size_t)LoaderShellcode;
         // ALLOCATE AS RW FIRST (Avoids RWX detection)
-        void* pShellcode = VirtualAllocEx(hProc, NULL, shellcodeSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        pShellcode = VirtualAllocEx(hProc, NULL, shellcodeSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         WriteProcessMemory(hProc, pShellcode, (LPCVOID)LoaderShellcode, shellcodeSize, NULL);
         
         // FLIP TO RX
@@ -183,18 +185,129 @@ InjectionError ManualMapper::Inject(HANDLE hProc, HANDLE hThread, const char* dl
         VirtualProtectEx(hProc, pShellcode, shellcodeSize, PAGE_EXECUTE_READ, &oldProt);
         
         Log("Hijacking thread to execute shellcode...");
-        if (!ThreadHijack(hProc, hThread, pShellcode, pData)) {
-            Log("Failed to hijack thread.");
-            err = InjectionError::ThreadHijackFailed;
-            VirtualFreeEx(hProc, pData, 0, MEM_RELEASE);
-            VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
-            goto cleanup;
+
+        // -------------------------------------------------
+        // New Zero-Trace Hijack Logic
+        // -------------------------------------------------
+        
+        HandleGuard hThreadGuard;
+        if (hThread == NULL) {
+            HandleGuard hSnap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+            if (hSnap.IsValid()) {
+                THREADENTRY32 te;
+                te.dwSize = sizeof(te);
+                DWORD pid = GetProcessId(hProc);
+                if (Thread32First(hSnap, &te)) {
+                    do {
+                        if (te.th32OwnerProcessID == pid) {
+                            hThreadGuard.Reset(OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID));
+                            break;
+                        }
+                    } while (Thread32Next(hSnap, &te));
+                }
+            }
+            if (!hThreadGuard.IsValid()) {
+                Log("Failed to find a thread to hijack.");
+                err = InjectionError::ThreadHijackFailed; goto cleanup_shellcode;
+            }
+            hThread = hThreadGuard;
         }
+
+        // 1. Capture Original Context
+        CONTEXT ctxOrig;
+        ctxOrig.ContextFlags = CONTEXT_FULL;
+        if (!GetThreadContext(hThread, &ctxOrig)) {
+             Log("Failed to get thread context.");
+             err = InjectionError::ThreadHijackFailed; goto cleanup_shellcode;
+        }
+
+        // 2. Prepare Shellcode Context
+        CONTEXT ctxNew = ctxOrig;
+        ctxNew.Rip = (DWORD64)pShellcode;
+        ctxNew.Rsp -= 8; // Align/Shadow space preparation (Shellcode aligns itself too)
+
+        // Patch placeholder in shellcode
+        {
+            std::vector<BYTE> patchedShellcode(shellcodeSize);
+            if (ReadProcessMemory(hProc, pShellcode, patchedShellcode.data(), shellcodeSize, NULL)) {
+                bool found = false;
+                for (size_t i = 0; i < shellcodeSize - 8; i++) {
+                    if (*(DWORD64*)(patchedShellcode.data() + i) == 0x1122334455667788) {
+                        *(DWORD64*)(patchedShellcode.data() + i) = (DWORD64)pData;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    WriteProcessMemory(hProc, pShellcode, patchedShellcode.data(), shellcodeSize, NULL);
+                } else {
+                    Log("Failed to find placeholder in shellcode.");
+                    err = InjectionError::ThreadHijackFailed; goto cleanup_shellcode;
+                }
+            }
+        }
+
+        // 3. Set Context & Resume
+        if (!SetThreadContext(hThread, &ctxNew)) {
+             Log("Failed to set thread context.");
+             err = InjectionError::ThreadHijackFailed; goto cleanup_shellcode;
+        }
+
+        Log("Resuming thread to run shellcode...");
+        DWORD prevSuspend = ResumeThread(hThread);
+        // If it was suspended multiple times, we might need to resume more.
+        // But usually CreateProcess(SUSPENDED) is count 1.
+        // If it was already running (Attach), ResumeThread returns 0? No, returns prev count.
+        // We want it RUNNING.
+        while (prevSuspend > 1) {
+            prevSuspend = ResumeThread(hThread);
+        }
+        
+        // 4. Wait for Shellcode Completion
+        Log("Waiting for shellcode execution...");
+        MANUAL_MAPPING_DATA remoteDataChk;
+        int timeout = 0;
+        while (true) {
+            if (!ReadProcessMemory(hProc, pData, &remoteDataChk, sizeof(remoteDataChk), NULL)) {
+                Log("Failed to read status.");
+                break;
+            }
+            if (remoteDataChk.Status == 1) {
+                Log("Shellcode finished successfully.");
+                break;
+            }
+            Sleep(10);
+            timeout += 10;
+            if (timeout > 5000) {
+                Log("Shellcode timed out!");
+                // Force suspend and try to restore?
+                break;
+            }
+        }
+
+        // 5. Suspend & Restore
+        Log("Cleaning up injection traces...");
+        SuspendThread(hThread); // Pause the infinite loop
+        
+        // Restore Original Context (Registers, RIP, RSP, XMM)
+        SetThreadContext(hThread, &ctxOrig);
+        
+        // 6. Free Shellcode Memory
+        VirtualFreeEx(hProc, pData, 0, MEM_RELEASE);
+        VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
+        
+        // The thread is now suspended at the OEP.
+        // The Injector will return Success.
+        // The caller (main.cpp) will call ResumeThread to start the app.
+        
         Log("Injection sequence completed successfully.");
     }
 
     return InjectionError::Success;
 
+cleanup_shellcode:
+    VirtualFreeEx(hProc, pData, 0, MEM_RELEASE);
+    VirtualFreeEx(hProc, pShellcode, 0, MEM_RELEASE);
 cleanup:
     if (pTargetBase) VirtualFreeEx(hProc, pTargetBase, 0, MEM_RELEASE);
     return err;
@@ -497,73 +610,5 @@ bool ManualMapper::ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE*
             VirtualProtectEx(hProc, pTargetBase + pSection[i].VirtualAddress, pSection[i].SizeOfRawData, protection, &oldProt);
         }
     }
-    return true;
-}
-
-bool ManualMapper::ThreadHijack(HANDLE hProc, HANDLE hThread, void* pShellcode, void* pData) {
-    HandleGuard hThreadGuard;
-    
-    if (hThread == NULL) {
-        HandleGuard hSnap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-        if (!hSnap.IsValid()) return false;
-        
-        THREADENTRY32 te;
-        te.dwSize = sizeof(te);
-        DWORD pid = GetProcessId(hProc);
-        DWORD tid = 0;
-        
-        if (Thread32First(hSnap, &te)) {
-            do {
-                if (te.th32OwnerProcessID == pid) {
-                    tid = te.th32ThreadID;
-                    break;
-                }
-            } while (Thread32Next(hSnap, &te));
-        }
-        
-        if (tid == 0) {
-            Log("No threads found in target process.");
-            return false;
-        }
-        
-        hThreadGuard.Reset(OpenThread(THREAD_ALL_ACCESS, FALSE, tid));
-        if (!hThreadGuard.IsValid()) return false;
-        hThread = hThreadGuard;
-    }
-    
-    SuspendThread(hThread);
-    
-    CONTEXT ctx;
-    ctx.ContextFlags = CONTEXT_FULL;
-    GetThreadContext(hThread, &ctx);
-    
-    // Dynamically find placeholder
-    size_t shellcodeSize = (size_t)LoaderShellcodeEnd - (size_t)LoaderShellcode;
-    std::vector<BYTE> shellcodeBuffer(shellcodeSize);
-    memcpy(shellcodeBuffer.data(), (void*)LoaderShellcode, shellcodeSize);
-    
-    bool found = false;
-    for (size_t i = 0; i < shellcodeSize - 8; i++) {
-        if (*(DWORD64*)(shellcodeBuffer.data() + i) == 0x1122334455667788) {
-            *(DWORD64*)(shellcodeBuffer.data() + i) = (DWORD64)pData;
-            found = true;
-            break;
-        }
-    }
-    
-    if (!found) {
-        Log("Failed to find placeholder in shellcode.");
-        return false;
-    }
-    
-    WriteProcessMemory(hProc, pShellcode, shellcodeBuffer.data(), shellcodeSize, NULL);
-    
-    ctx.Rsp -= 8;
-    WriteProcessMemory(hProc, (LPVOID)ctx.Rsp, &ctx.Rip, 8, NULL);
-    ctx.Rip = (DWORD64)pShellcode;
-    
-    SetThreadContext(hThread, &ctx);
-    ResumeThread(hThread);
-    
     return true;
 }

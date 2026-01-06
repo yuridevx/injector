@@ -55,7 +55,6 @@ private:
     // ProcessImports is now handled by shellcode, but we might need a helper for recursive mapping checks
     static bool CheckRecursiveDependencies(HANDLE hProc, const char* dllPath);
     static bool ApplyProtections(HANDLE hProc, PIMAGE_NT_HEADERS64 pNt, BYTE* pTargetBase);
-    static bool ThreadHijack(HANDLE hProc, HANDLE hThread, void* pShellcode, void* pData);
     
     // Robust Remote Parsing
     static HMODULE GetRemoteModuleHandle(HANDLE hProc, const char* moduleName);
