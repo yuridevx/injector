@@ -48,9 +48,9 @@ if (-not (Test-Path $BinDir)) {
 
 if (Test-Path $BinDir) {
     Write-Host "Copying artifacts from $BinDir to $ReleaseDir..."
-    
-    $artifacts = @("TargetApp.exe", "Injector.exe", "Payload.dll")
-    
+
+    $artifacts = @("TargetApp.exe", "Injector.exe", "Payload.dll", "ManualMapLib.lib")
+
     foreach ($art in $artifacts) {
         $src = Join-Path $BinDir $art
         if (Test-Path $src) {
@@ -60,9 +60,29 @@ if (Test-Path $BinDir) {
             Write-Warning "Artifact not found: $src"
         }
     }
+
+    # Copy headers for static linking
+    $includeDir = Join-Path $ReleaseDir "include"
+    New-Item -Path $includeDir -ItemType Directory -Force | Out-Null
+    Copy-Item -Path "ManualMapLib/ManualMapper.h" -Destination $includeDir
+    Write-Host " - Copied ManualMapper.h to include/"
 } else {
     Write-Error "Binary directory not found: $BinDir"
     exit 1
 }
 
 Write-Host "Release Build Complete."
+
+# 6. Generate run.ps1 script
+$AbsReleaseDir = (Resolve-Path $ReleaseDir).Path
+$RunScript = @"
+`$InjectorPath = "$AbsReleaseDir\Injector.exe"
+`$TargetPath = "$AbsReleaseDir\TargetApp.exe"
+`$PayloadPath = "$AbsReleaseDir\Payload.dll"
+
+& `$InjectorPath `$TargetPath `$PayloadPath
+"@
+
+$RunScriptPath = Join-Path $ReleaseDir "run.ps1"
+Set-Content -Path $RunScriptPath -Value $RunScript
+Write-Host " - Generated run.ps1"
