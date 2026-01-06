@@ -1,5 +1,4 @@
 #include "ManualMapper.h"
-#include "injector.h" // HandleGuard
 #include <fstream>
 #include <iostream>
 #include <TlHelp32.h>
